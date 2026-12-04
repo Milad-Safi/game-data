@@ -1,11 +1,13 @@
 {
   "version": 1,
   "season": 2026,
-  "updatedAt": "2026-12-03T04:01:52.990Z",
+  "updatedAt": "2026-12-04T05:23:19.590Z",
   "latestGameDate": "2026-11-30",
-  "scheduledCompletedGames": 179,
+  "scheduledCompletedGames": 180,
   "includedGames": 179,
-  "excludedGames": [],
+  "excludedGames": [
+    "2026_13_KC_LA"
+  ],
   "teams": [
     "ARI",
     "ATL",
@@ -21886,5 +21888,7 @@
     "https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_2026.csv",
     "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_2026.csv.gz"
   ],
-  "warnings": []
+  "warnings": [
+    "1 completed game(s) await matching team, player and play-by-play data; all metrics use the same included games."
+  ]
 }
