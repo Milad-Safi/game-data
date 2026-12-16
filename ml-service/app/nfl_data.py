@@ -5,6 +5,10 @@ import datetime as dt
 import os
 import re
 import tempfile
+import hashlib
+import time
+from pathlib import Path
+from functools import wraps
 from threading import RLock
 
 import polars as pl
@@ -73,24 +77,88 @@ def manifest(dataset):
     return assets, seasons
 
 
-def load(dataset, season):
-    """Serialize cold loads; nflreadpy's disk cache handles reuse across requests."""
+def serialized(fn):
+    """Keep large NFL reads/builds from overlapping in one worker."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with LOCK:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+# Only metadata is retained here; source frames live on disk.
+_FILES = {}
+
+
+@serialized
+def source_file(dataset, season):
     if season > current_season():
         raise HTTPException(422, "Season is later than the current NFL season.")
-    with LOCK:
-        try:
-            fn = getattr(nfl, SPECS[dataset][2])
-            if dataset in ("teams", "players"):
-                return fn()
-            return fn(season)
-        except (ConnectionError, ValueError, requests.RequestException) as exc:
-            # A missing season is different from an upstream outage. Do not fall back
-            # to an older season while labelling the response as the requested one.
-            assets, seasons = manifest(dataset)
-            expected = SPECS[dataset][1].format(season=season) + ".parquet"
-            if "{season}" in SPECS[dataset][1] and expected not in assets:
-                raise HTTPException(404, {"message": "Requested nflverse season is not published.", "dataset": dataset, "season": season, "available_seasons": seasons}) from exc
-            raise HTTPException(503, {"message": "nflverse data could not be loaded; retry later.", "dataset": dataset, "season": season}) from exc
+    url = source(dataset, season)["url"]
+    root = Path(os.environ["NFLREADPY_CACHE_DIR"]) / "projected"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / (hashlib.sha256(url.encode()).hexdigest() + ".parquet")
+    ttl = int(os.environ["NFLREADPY_CACHE_DURATION"])
+    entry = _FILES.get(url)
+    if entry and path.exists() and time.monotonic() - entry[0] < ttl:
+        return path, entry[1]
+    temporary = None
+    try:
+        # Never retain the HTTP body or decompress all columns just to cache it.
+        with requests.get(url, stream=True, timeout=int(os.environ["NFLREADPY_TIMEOUT"])) as response:
+            response.raise_for_status()
+            digest = hashlib.sha256()
+            with tempfile.NamedTemporaryFile(dir=root, delete=False) as output:
+                temporary = Path(output.name)
+                for chunk in response.iter_content(chunk_size=256 * 1024):
+                    output.write(chunk)
+                    digest.update(chunk)
+        pl.read_parquet_schema(temporary)
+        os.replace(temporary, path)
+        _FILES[url] = (time.monotonic(), digest.hexdigest())
+        return path, digest.hexdigest()
+    except (OSError, ValueError, requests.RequestException, pl.exceptions.PolarsError) as exc:
+        if isinstance(exc, requests.HTTPError) and exc.response.status_code == 404:
+            _, seasons = manifest(dataset)
+            raise HTTPException(404, {"message": "Requested nflverse season is not published.",
+                                     "dataset": dataset, "season": season, "available_seasons": seasons}) from exc
+        # Expired injury/roster data must not silently become current availability.
+        raise HTTPException(503, {"message": "nflverse data could not be loaded; retry later.",
+                                 "dataset": dataset, "season": season}) from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def scan(dataset, season, *, all_seasons=False):
+    path, _ = source_file(dataset, season)
+    frame = pl.scan_parquet(path)
+    if dataset == "schedule":
+        if not all_seasons:
+            frame = frame.filter(pl.col("season") == season)
+        # Match nflreadpy's schedule normalization.
+        frame = frame.with_columns(pl.when(pl.col("roof").is_in(
+            ["dome", "outdoors", "closed", "open"])).then(pl.col("roof"))
+            .otherwise(None).alias("roof"))
+    return frame
+
+
+@serialized
+def load(dataset, season, columns=None, *, regular_only=False, latest=None, optional_columns=()):
+    frame = scan(dataset, season)
+    names = frame.collect_schema().names()
+    if regular_only:
+        for column, value in (("season", season), ("season_type", "REG"), ("game_type", "REG")):
+            if column in names:
+                frame = frame.filter(pl.col(column) == value)
+    if latest and latest in names:
+        # Find snapshot keys using only two columns, then prune the payload scan.
+        keys = frame.group_by("team").agg(pl.col(latest).max()).collect(engine="streaming")
+        frame = frame.filter(pl.col(latest).is_in(keys[latest].drop_nulls().unique().to_list()))
+        frame = frame.join(keys.lazy(), on=["team", latest], how="semi", maintain_order="left")
+    if columns is not None:
+        frame = frame.select([c for c in columns if c in names or c not in optional_columns])
+    return frame.collect(engine="streaming")
 
 
 def availability(dataset):
@@ -99,7 +167,7 @@ def availability(dataset):
         # These releases contain all years in one asset; verify seasons from rows.
         with LOCK:
             try:
-                df = nfl.load_schedules(True)
+                df = scan("schedule", current_season(), all_seasons=True).select("season").unique().collect()
                 seasons = sorted(df["season"].drop_nulls().unique().to_list())
             except (ConnectionError, ValueError) as exc:
                 raise HTTPException(503, "Cannot inspect seasons inside the nflverse aggregate asset.") from exc
@@ -123,36 +191,41 @@ def filter_rows(df, *, team=None, week=None, game=None, player=None, season_type
     for value, candidates, label in filters:
         if value is None:
             continue
-        columns = [c for c in candidates if c in df.columns]
+        names = df.collect_schema().names() if isinstance(df, pl.LazyFrame) else df.columns
+        columns = [c for c in candidates if c in names]
         if not columns:
             raise HTTPException(422, f"This dataset has no {label} filter; inspect its schema or use a PBP join.")
         df = df.filter(pl.any_horizontal([pl.col(c) == value for c in columns]))
     return df
 
 
+@serialized
 def inspect_rows(dataset, season, *, team=None, week=None, game=None, player=None, season_type=None, limit=25, offset=0, columns=None, latest_snapshot=True):
-    df = load(dataset, season)
+    df = scan(dataset, season)
     if dataset == "teams":
         schedule = load("schedule", season)
         teams = set(schedule["home_team"].to_list() + schedule["away_team"].to_list())
         df = df.filter(pl.col("team_abbr").is_in(teams))
-    if dataset == "depth_charts" and latest_snapshot and "dt" in df.columns:
-        df = df.filter(pl.col("dt") == pl.col("dt").max().over("team"))
+    if dataset == "depth_charts" and latest_snapshot and "dt" in df.collect_schema():
+        keys = df.group_by("team").agg(pl.col("dt").max()).collect(engine="streaming")
+        df = df.filter(pl.col("dt").is_in(keys["dt"].drop_nulls().unique().to_list()))
+        df = df.join(keys.lazy(), on=["team", "dt"], how="semi", maintain_order="left")
     df = filter_rows(df, team=team, week=week, game=game, player=player, season_type=season_type)
-    schema = {c: str(t) for c, t in df.schema.items()}
-    total = df.height
+    schema = {c: str(t) for c, t in df.collect_schema().items()}
+    total = df.select(pl.len()).collect().item()
     if columns:
         chosen = list(dict.fromkeys(c.strip() for c in columns.split(",") if c.strip()))
-        invalid = sorted(set(chosen) - set(df.columns))
+        invalid = sorted(set(chosen) - set(schema))
         if invalid:
-            raise HTTPException(422, {"unknown_columns": invalid, "available_columns": df.columns})
+            raise HTTPException(422, {"unknown_columns": invalid, "available_columns": list(schema)})
         df = df.select(chosen)
     return {"dataset": dataset, "season": season, "source": source(dataset, season),
             "retrieved_at": dt.datetime.now(dt.timezone.utc).isoformat(), "cache_ttl_seconds": int(os.environ["NFLREADPY_CACHE_DURATION"]),
             "total_matching_rows": total, "limit": limit, "offset": offset, "schema": schema,
-            "rows": df.slice(offset, limit).to_dicts()}
+            "rows": df.slice(offset, limit).collect(engine="streaming").to_dicts()}
 
 
+@serialized
 def team_summary(team, season):
     team = team.upper()
     schedule = load("schedule", season)
@@ -175,7 +248,12 @@ def team_summary(team, season):
               "deferred": {"red_zone_td_pct": "Deferred: choose and validate a drive-entry denominator, including drives starting inside the 20, before publishing.", "red_zone_td_pct_allowed": "Same drive-level definition required."}, "warnings": []}
     if not gp:
         return result
-    stats = load("team_stats", season).filter(pl.col("game_id").is_in(ids) & (pl.col("season_type") == "REG"))
+    stats = scan("team_stats", season).filter(pl.col("game_id").is_in(ids) & (pl.col("season_type") == "REG"))
+    stat_columns = stats.collect_schema().names()
+    stats = stats.select([c for c in (
+        "game_id", "team", "opponent_team", "passing_yards", "sack_yards_lost",
+        "rushing_yards", "passing_interceptions", "fumbles_lost_total", "penalties", "penalty_yards"
+    ) if c in stat_columns]).collect(engine="streaming")
     own = stats.filter(pl.col("team") == team)
     opp = stats.filter(pl.col("opponent_team") == team)
     complete = own.height == gp and opp.height == gp and own["game_id"].n_unique() == gp and opp["game_id"].n_unique() == gp
@@ -195,7 +273,10 @@ def team_summary(team, season):
         result[f"{col}_per_game"] = value / gp if complete and value is not None else None
     if not complete:
         result["warnings"].append("Team stats do not contain exactly one row per team/completed game; affected metrics are null, not divided by mismatched GP.")
-    pbp = load("pbp", season).filter(pl.col("game_id").is_in(ids))
+    pbp = scan("pbp", season).filter(pl.col("game_id").is_in(ids)).select(
+        pl.col("game_id", "play_id", "total_home_score", "total_away_score", "posteam", "defteam"),
+        pl.col("^(play_deleted|third_down_converted|third_down_failed|fourth_down_converted|fourth_down_failed|first_down_pass|first_down_rush|first_down_penalty)$")
+    ).collect(engine="streaming")
     covered = pbp["game_id"].n_unique()
     duplicate_keys = pbp.select("game_id", "play_id").is_duplicated().any()
     # Check terminal scoreboard against schedule before treating PBP as complete.

@@ -132,13 +132,33 @@ Headshots come from current roster `headshot_url`; missing/broken images use tea
 
 ## Operations
 
-No startup downloads. Existing nflreadpy filesystem cache defaults to one hour;
-aggregate TD snapshot uses the existing in-memory cache for 15 minutes. A lock prevents
-concurrent cold TD requests duplicating the build. PBP is narrowed to needed columns
-before row iteration; only compact aggregates remain cached, not full PBP/depth files.
-`generated_at` is calculation time, not proof of source freshness. Recomputing uses
-current source data so corrections are incorporated when caches expire. Render cold
-starts still apply. No background scheduler or infrastructure was added.
+No startup downloads. NFL release downloads stream in 256 KiB chunks into an atomic
+disk cache; no complete HTTP body is retained. Sources are checked on demand with
+the existing `NFLREADPY_CACHE_DURATION` (one hour by default). A failed expired
+availability-source refresh returns an error rather than silently using stale reports.
+
+Parquet projection reads only the 28 PBP evidence columns and the required roster
+fields. Depth/injury snapshot keys are found before reading their matching payloads.
+Roster/injury frames are released after their lookup tables are built. Exploration
+filters, projections, counts and limits run through lazy Parquet scans.
+
+One compact TD aggregate is retained per worker. Content hashes for all six input
+files invalidate it, including schedule, roster, depth and injury changes. Identical
+refreshed files do not trigger aggregation. UTC date changes refresh age warnings;
+kickoff transitions remove started games even if source bytes are unchanged.
+The response's existing 900-second cache hint remains suitable for consumers;
+server-side aggregates can be reused longer when the source hashes are unchanged.
+`generated_at` is calculation time, not proof of source freshness.
+
+NFL reads/builds share a process-local lock, so concurrent TD and exploration requests
+cannot overlap large materializations. NHL code does not acquire this lock. There is
+no background scheduler, new database, or external cache.
+
+Production should use one worker on the small Render instance, e.g.
+`uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --workers 1`, without `--reload`.
+This repository does not contain the Render start command or worker environment
+settings; verify those in Render before deployment. Each additional worker owns its
+own imports, source metadata and TD aggregate.
 
 ## Documentation
 

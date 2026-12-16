@@ -11,7 +11,6 @@ import polars as pl
 from fastapi import HTTPException
 
 from . import nfl_data as data
-from .cache import cached
 
 LOCK = RLock()
 DEFENSE_PRIOR_GAMES = 3
@@ -75,6 +74,7 @@ def keyed(rows, keys):
     return result
 
 
+@data.serialized
 def build():
     season = data.current_season()
     now = datetime.now(timezone.utc)
@@ -103,17 +103,30 @@ def build():
         return state
 
     # Required sources fail explicitly rather than quietly skipping availability checks.
-    roster = data.load('rosters', season).filter(pl.col('season') == season)
-    weekly = regular(data.load('weekly_rosters', season), season)
-    depth = data.load('depth_charts', season)
-    injury = regular(data.load('injuries', season), season)
-    pbp = regular(data.load('pbp', season), season).select(
+    roster = data.load('rosters', season, columns=['season', 'week', 'team', 'gsis_id', 'position', 'full_name', 'status', 'status_description_abbr', 'headshot_url'], optional_columns=('week',)).filter(pl.col('season') == season)
+    weekly = regular(data.load('weekly_rosters', season, columns=['week', 'team', 'gsis_id', 'position'], regular_only=True), season)
+    depth = data.load('depth_charts', season, latest='dt')
+    injury = regular(data.load('injuries', season, regular_only=True, latest='week'), season)
+    # Weekly rosters classify historical plays; current roster controls upcoming eligibility.
+    history = keyed(weekly.select('week', 'team', 'gsis_id', 'position').unique().to_dicts(), ['week', 'team', 'gsis_id'])
+    roster = roster.filter(pl.col('gsis_id').is_not_null())
+    if 'week' in roster.columns:
+        roster = roster.filter(pl.col('week').fill_null(0) == pl.col('week').fill_null(0).max().over(['team', 'gsis_id']))
+    current = keyed(roster.select('team', 'gsis_id', 'position', 'full_name', 'status', 'status_description_abbr', 'headshot_url').unique().to_dicts(), ['team', 'gsis_id'])
+    del roster, weekly
+    depth_rows = depth.to_dicts()
+    injury_weeks = {r['team']: r['week'] for r in injury.group_by('team').agg(pl.col('week').max()).to_dicts()}
+    injury_map = defaultdict(list)
+    for r in injury.to_dicts():
+        injury_map[(r['team'], r['gsis_id'])].append(r)
+    del depth, injury
+    pbp = data.load('pbp', season, regular_only=True, columns=[
         'game_id', 'play_id', 'week', 'posteam', 'defteam', 'yardline_100',
         'total_home_score', 'total_away_score', 'play_deleted', 'play_type',
         'two_point_attempt', 'pass_attempt', 'rush_attempt', 'sack', 'qb_spike',
         'qb_kneel', 'qb_scramble', 'complete_pass', 'pass_touchdown', 'rush_touchdown',
         'td_player_id', 'td_team', 'passer_player_id', 'passer_player_name',
-        'receiver_player_id', 'receiver_player_name', 'rusher_player_id', 'rusher_player_name')
+        'receiver_player_id', 'receiver_player_name', 'rusher_player_id', 'rusher_player_name'])
     pbp = pbp.filter(pl.col('game_id').is_in([g['game_id'] for g in completed]))
     if pbp.select('game_id', 'play_id').is_duplicated().any():
         raise HTTPException(503, 'Duplicate PBP game/play keys; TD aggregation withheld.')
@@ -131,23 +144,10 @@ def build():
         state['empty_reason'] = 'No completed games have verified PBP scoreboards.'
         return state
 
-    # Weekly rosters classify historical plays; current roster controls upcoming eligibility.
-    history = keyed(weekly.select('week', 'team', 'gsis_id', 'position').unique().to_dicts(), ['week', 'team', 'gsis_id'])
-    roster = roster.filter(pl.col('gsis_id').is_not_null())
-    if 'week' in roster.columns:
-        roster = roster.filter(pl.col('week').fill_null(0) == pl.col('week').fill_null(0).max().over(['team', 'gsis_id']))
-    current = keyed(roster.select('team', 'gsis_id', 'position', 'full_name', 'status', 'status_description_abbr', 'headshot_url').unique().to_dicts(), ['team', 'gsis_id'])
-    depth = depth.filter(pl.col('dt') == pl.col('dt').max().over('team'))
-    depth_rows = depth.to_dicts()
     state['source_snapshots']['depth_by_team'] = {r['team']: r['dt'] for r in depth_rows}
     for team, stamp in state['source_snapshots']['depth_by_team'].items():
         if (now - datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))).days > 7:
             warnings.append(f'{team}: depth chart snapshot is over seven days old.')
-    injury_weeks = {r['team']: r['week'] for r in injury.group_by('team').agg(pl.col('week').max()).to_dicts()}
-    latest_injuries = injury.filter(pl.col('week') == pl.col('week').max().over('team'))
-    injury_map = defaultdict(list)
-    for r in latest_injuries.to_dicts():
-        injury_map[(r['team'], r['gsis_id'])].append(r)
     state['source_snapshots']['injury_week_by_team'] = injury_weeks
     warnings.append('Availability reflects latest loaded nflverse reports, not a live inactive list. Missing report entries do not prove health.')
 
@@ -231,9 +231,39 @@ def build():
     return state
 
 
+_SNAPSHOT = None
+_SNAPSHOT_KEY = None
+
+
 def snapshot():
-    with LOCK:
-        return cached(f'nfl:td:{SELECTION_VERSION}:{data.current_season()}', 900, build)
+    global _SNAPSHOT, _SNAPSHOT_KEY
+    with LOCK, data.LOCK:
+        season = data.current_season()
+        sources = ('schedule', 'rosters', 'weekly_rosters', 'depth_charts', 'injuries', 'pbp')
+        now = datetime.now(timezone.utc)
+        schedule = regular(data.load('schedule', season), season)
+        rows = schedule.to_dicts()
+        has_completed = any(g['home_score'] is not None and g['away_score'] is not None for g in rows)
+        has_upcoming = any(g['home_score'] is None and g['away_score'] is None and (
+            not g.get('gameday') or datetime.fromisoformat(
+                f"{g['gameday']}T{g.get('gametime') or '00:00'}").replace(
+                tzinfo=ZoneInfo('America/New_York')) > now) for g in rows)
+        if not has_completed or not has_upcoming:
+            sources = ('schedule',)
+        fingerprints = tuple(data.source_file(name, season)[1] for name in sources)
+        # Source changes invalidate all evidence/availability together. Daily refresh
+        # also maintains age warnings without rebuilding every fifteen minutes.
+        key = (season, SELECTION_VERSION, fingerprints, now.date())
+        if key != _SNAPSHOT_KEY:
+            _SNAPSHOT = build()
+            _SNAPSHOT_KEY = key
+        # Kickoffs can pass even when the schedule file hasn't changed.
+        games = _SNAPSHOT['games']
+        if any(g.get('gameday') and datetime.fromisoformat(
+                f"{g['gameday']}T{g.get('gametime') or '00:00'}").replace(
+                tzinfo=ZoneInfo('America/New_York')) <= now for g in games):
+            _SNAPSHOT = build()
+        return _SNAPSHOT
 
 
 def eligibility(s, team, pid):
